@@ -10,18 +10,17 @@ import java.nio.charset.StandardCharsets;
 
 public class InterBrokerServer {
 
-    private final String brokerId;
-    private final String clusterName;
+    private final BrokerMetadata metadata;
+    private final BrokerRegistry registry;
     private final int port;
 
     public InterBrokerServer(
-            String brokerId,
-            String clusterName,
-            int port
+            BrokerMetadata metadata,
+            BrokerRegistry registry
     ) {
-        this.brokerId = brokerId;
-        this.clusterName = clusterName;
-        this.port = port;
+        this.metadata = metadata;
+        this.registry = registry;
+        this.port = metadata.internalPort();
     }
 
     public void start() throws Exception {
@@ -68,7 +67,6 @@ public class InterBrokerServer {
             socket.setKeepAlive(true);
             socket.setTcpNoDelay(true);
 
-
             String request = reader.readLine();
 
             if (request == null) {
@@ -87,14 +85,12 @@ public class InterBrokerServer {
             String remoteBrokerId = parts[1];
             String remoteClusterName = parts[2];
 
-
-            if (!clusterName.equals(remoteClusterName)) {
+            if (!metadata.clusterName().equals(remoteClusterName)) {
                 writer.println("ERROR|CLUSTER_MISMATCH");
                 return;
             }
 
-
-            if (brokerId.equals(remoteBrokerId)) {
+            if (metadata.brokerId().equals(remoteBrokerId)) {
                 writer.println("ERROR|SELF_CONNECTION");
                 return;
             }
@@ -102,15 +98,16 @@ public class InterBrokerServer {
             System.out.println(
                     "Broker " + remoteBrokerId
                             + " established persistent connection to "
-                            + brokerId
+                            + metadata.brokerId()
             );
-
 
             writer.println(
-                    "HANDSHAKE_OK|" + brokerId + "|" + clusterName
+                    "HANDSHAKE_OK|"
+                            + metadata.brokerId()
+                            + "|"
+                            + metadata.clusterName()
             );
 
-            // Step 5: Keep processing requests on the same socket.
             String message;
 
             while ((message = reader.readLine()) != null) {
@@ -122,7 +119,43 @@ public class InterBrokerServer {
 
                 if (message.equals("PING")) {
 
-                    writer.println("PONG|" + brokerId);
+                    writer.println(
+                            "PONG|" + metadata.brokerId()
+                    );
+
+                } else if (message.equals("GET_METADATA")) {
+
+                    writer.println(
+                            "METADATA|"
+                                    + metadata.brokerId() + "|"
+                                    + metadata.clusterName() + "|"
+                                    + metadata.host() + "|"
+                                    + metadata.clientPort() + "|"
+                                    + metadata.internalPort()
+                    );
+
+                } else if (message.equals("GET_CLUSTER_METADATA")) {
+
+                    StringBuilder response =
+                            new StringBuilder("CLUSTER_METADATA");
+
+                    registry.getAllBrokers().forEach(
+                            (brokerId, brokerMetadata) -> {
+
+                                response.append("|")
+                                        .append(brokerMetadata.brokerId())
+                                        .append(",")
+                                        .append(brokerMetadata.clusterName())
+                                        .append(",")
+                                        .append(brokerMetadata.host())
+                                        .append(",")
+                                        .append(brokerMetadata.clientPort())
+                                        .append(",")
+                                        .append(brokerMetadata.internalPort());
+                            }
+                    );
+
+                    writer.println(response);
 
                 } else {
 
@@ -132,14 +165,13 @@ public class InterBrokerServer {
 
             System.out.println(
                     "Broker " + remoteBrokerId
-                            + " disconnected from " + brokerId
+                            + " disconnected from "
+                            + metadata.brokerId()
             );
 
         } catch (Exception e) {
-
             System.err.println(
-                    "Inter-broker connection error: "
-                            + e.getMessage()
+                    "Inter-broker connection error: " + e.getMessage()
             );
         }
     }

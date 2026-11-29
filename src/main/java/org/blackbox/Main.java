@@ -1,7 +1,10 @@
 
 package org.blackbox;
 
+import org.blackbox.cluster.BrokerMetadata;
+import org.blackbox.cluster.BrokerRegistry;
 import org.blackbox.cluster.ClusterConfig;
+import org.blackbox.cluster.HeartbeatMonitor;
 import org.blackbox.cluster.InterBrokerClient;
 import org.blackbox.cluster.InterBrokerServer;
 import org.blackbox.consumer.Consumer;
@@ -33,16 +36,13 @@ public class Main {
                 ? Path.of(args[3])
                 : Path.of("offsets");
 
-
         ClusterConfig clusterConfig =
                 ClusterConfig.load("config/cluster.properties");
-
 
         ClusterConfig.BrokerAddress localBroker =
                 clusterConfig.getBroker(brokerId);
 
         int internalPort = localBroker.internalPort();
-
 
         if (localBroker.port() != port) {
             throw new IllegalArgumentException(
@@ -75,7 +75,6 @@ public class Main {
             ConsumerGroupManager groupManager =
                     new ConsumerGroupManager(topicManager);
 
-
             BlackboxServer server = new BlackboxServer(
                     port,
                     producer,
@@ -84,13 +83,19 @@ public class Main {
                     groupManager
             );
 
+            BrokerMetadata localMetadata = new BrokerMetadata(
+                    brokerId,
+                    clusterConfig.getClusterName(),
+                    localBroker.host(),
+                    localBroker.port(),
+                    localBroker.internalPort()
+            );
+
+            BrokerRegistry brokerRegistry = new BrokerRegistry();
+            brokerRegistry.register(localMetadata);
 
             InterBrokerServer interBrokerServer =
-                    new InterBrokerServer(
-                            brokerId,
-                            clusterConfig.getClusterName(),
-                            internalPort
-                    );
+                    new InterBrokerServer(localMetadata,brokerRegistry);
 
             Thread interBrokerThread = new Thread(() -> {
 
@@ -108,21 +113,26 @@ public class Main {
 
             interBrokerThread.start();
 
-
             InterBrokerClient interBrokerClient =
                     new InterBrokerClient(
                             brokerId,
                             clusterConfig.getClusterName()
                     );
 
+            HeartbeatMonitor heartbeatMonitor =
+                    new HeartbeatMonitor(
+                            brokerId,
+                            interBrokerClient,
+                            brokerRegistry,
+                            clusterConfig
+                    );
 
             Runtime.getRuntime().addShutdownHook(
-                    new Thread(
-                            interBrokerClient::close,
-                            "inter-broker-shutdown-" + brokerId
-                    )
+                    new Thread(() -> {
+                        heartbeatMonitor.close();
+                        interBrokerClient.close();
+                    }, "cluster-shutdown-" + brokerId)
             );
-
 
             Thread peerConnectorThread = new Thread(() -> {
 
@@ -130,7 +140,6 @@ public class Main {
                         clusterConfig.getBrokers().entrySet()) {
 
                     String remoteBrokerId = entry.getKey();
-
 
                     if (remoteBrokerId.equals(brokerId)) {
                         continue;
@@ -140,8 +149,6 @@ public class Main {
                             entry.getValue();
 
                     try {
-
-                        // Establish a persistent connection.
                         interBrokerClient.connectWithRetry(
                                 remoteBrokerId,
                                 remoteBroker.host(),
@@ -150,8 +157,12 @@ public class Main {
                                 2000
                         );
 
-
                         interBrokerClient.ping(remoteBrokerId);
+
+                        BrokerMetadata remoteMetadata =
+                                interBrokerClient.getMetadata(remoteBrokerId);
+
+                        brokerRegistry.register(remoteMetadata);
 
                     } catch (InterruptedException e) {
 
@@ -167,10 +178,17 @@ public class Main {
                     }
                 }
 
+                System.out.println("Known broker registry:");
+
+                brokerRegistry.getAllBrokers().forEach((id, metadata) ->
+                        System.out.println(id + " -> " + metadata)
+                );
+
             }, "peer-connector-" + brokerId);
 
             peerConnectorThread.start();
 
+            heartbeatMonitor.start();
 
             server.start();
         }
