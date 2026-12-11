@@ -1,178 +1,178 @@
-
 package org.blackbox.cluster;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.blackbox.common.BrokerException;
+import org.blackbox.common.ErrorCode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
-import java.io.PrintWriter;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
-public class InterBrokerServer {
+/**
+ * Server side of the inter-broker protocol. A connection starts with a JSON
+ * handshake that checks the cluster name and rejects self-connections; every
+ * following line is a JSON request dispatched to the {@link Handler}.
+ */
+public class InterBrokerServer implements AutoCloseable {
 
-    private final BrokerMetadata metadata;
-    private final BrokerRegistry registry;
-    private final int port;
+    private static final Logger log = LoggerFactory.getLogger(InterBrokerServer.class);
 
-    public InterBrokerServer(
-            BrokerMetadata metadata,
-            BrokerRegistry registry
-    ) {
-        this.metadata = metadata;
-        this.registry = registry;
-        this.port = metadata.internalPort();
+    /** Handles one authenticated request and returns the response object. */
+    @FunctionalInterface
+    public interface Handler {
+        JsonNode handle(String fromBrokerId, String type, JsonNode request) throws Exception;
     }
 
-    public void start() throws Exception {
+    private final BrokerMetadata metadata;
+    private final Handler handler;
+    private final ObjectMapper json = new ObjectMapper();
+    private final Set<Socket> connections = ConcurrentHashMap.newKeySet();
+    private ServerSocket serverSocket;
+    private volatile boolean running;
 
-        try (ServerSocket serverSocket = new ServerSocket(port)) {
+    public InterBrokerServer(BrokerMetadata metadata, Handler handler) {
+        this.metadata = metadata;
+        this.handler = handler;
+    }
 
-            System.out.println(
-                    "Inter-broker server listening on port " + port
-            );
+    /** Binds the internal port and accepts connections on a background thread. */
+    public synchronized void start() throws IOException {
+        serverSocket = new ServerSocket();
+        serverSocket.setReuseAddress(true);
+        serverSocket.bind(new InetSocketAddress(metadata.internalPort()));
+        running = true;
+        Thread.ofPlatform().name("inter-broker-acceptor-" + metadata.brokerId()).daemon(true).start(this::acceptLoop);
+        log.info("Inter-broker server listening on port {}", metadata.internalPort());
+    }
 
-            while (true) {
-
+    private void acceptLoop() {
+        while (running) {
+            try {
                 Socket socket = serverSocket.accept();
-
-                Thread clientThread = new Thread(
-                        () -> handleConnection(socket)
-                );
-
-                clientThread.setName(
-                        "inter-broker-client-" + socket.getPort()
-                );
-
-                clientThread.start();
+                connections.add(socket);
+                Thread.ofVirtual().name("inter-broker-conn-" + socket.getPort()).start(() -> handleConnection(socket));
+            } catch (IOException e) {
+                if (running) {
+                    log.error("Inter-broker accept failed: {}", e.getMessage());
+                }
             }
         }
     }
 
     private void handleConnection(Socket socket) {
-
-        try (
-                socket;
-                BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(
-                                socket.getInputStream(),
-                                StandardCharsets.UTF_8
-                        )
-                );
-                PrintWriter writer = new PrintWriter(
-                        socket.getOutputStream(),
-                        true
-                )
-        ) {
+        String remoteBrokerId = null;
+        try (socket;
+             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+             Writer writer = new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8)) {
 
             socket.setKeepAlive(true);
             socket.setTcpNoDelay(true);
 
-            String request = reader.readLine();
-
-            if (request == null) {
+            String first = reader.readLine();
+            if (first == null) {
                 return;
             }
-
-            String[] parts = request.split("\\|", -1);
-
-            if (parts.length != 3
-                    || !parts[0].equals("HANDSHAKE")) {
-
-                writer.println("ERROR|INVALID_HANDSHAKE");
+            JsonNode handshake;
+            try {
+                handshake = json.readTree(first);
+            } catch (IOException e) {
+                write(writer, error(ErrorCode.INVALID_REQUEST, "INVALID_HANDSHAKE"));
                 return;
             }
-
-            String remoteBrokerId = parts[1];
-            String remoteClusterName = parts[2];
-
-            if (!metadata.clusterName().equals(remoteClusterName)) {
-                writer.println("ERROR|CLUSTER_MISMATCH");
+            if (!"HANDSHAKE".equals(handshake.path("type").asText())
+                    || handshake.path("brokerId").asText().isBlank()) {
+                write(writer, error(ErrorCode.INVALID_REQUEST, "INVALID_HANDSHAKE"));
                 return;
             }
-
+            remoteBrokerId = handshake.path("brokerId").asText();
+            if (!metadata.clusterName().equals(handshake.path("clusterName").asText())) {
+                write(writer, error(ErrorCode.INVALID_REQUEST, "CLUSTER_MISMATCH"));
+                return;
+            }
             if (metadata.brokerId().equals(remoteBrokerId)) {
-                writer.println("ERROR|SELF_CONNECTION");
+                write(writer, error(ErrorCode.INVALID_REQUEST, "SELF_CONNECTION"));
                 return;
             }
+            write(writer, json.createObjectNode()
+                    .put("type", "HANDSHAKE_OK")
+                    .put("brokerId", metadata.brokerId())
+                    .put("clusterName", metadata.clusterName()));
+            log.debug("Broker {} connected", remoteBrokerId);
 
-            System.out.println(
-                    "Broker " + remoteBrokerId
-                            + " established persistent connection to "
-                            + metadata.brokerId()
-            );
-
-            writer.println(
-                    "HANDSHAKE_OK|"
-                            + metadata.brokerId()
-                            + "|"
-                            + metadata.clusterName()
-            );
-
-            String message;
-
-            while ((message = reader.readLine()) != null) {
-
-                System.out.println(
-                        "Received from " + remoteBrokerId
-                                + ": " + message
-                );
-
-                if (message.equals("PING")) {
-
-                    writer.println(
-                            "PONG|" + metadata.brokerId()
-                    );
-
-                } else if (message.equals("GET_METADATA")) {
-
-                    writer.println(
-                            "METADATA|"
-                                    + metadata.brokerId() + "|"
-                                    + metadata.clusterName() + "|"
-                                    + metadata.host() + "|"
-                                    + metadata.clientPort() + "|"
-                                    + metadata.internalPort()
-                    );
-
-                } else if (message.equals("GET_CLUSTER_METADATA")) {
-
-                    StringBuilder response =
-                            new StringBuilder("CLUSTER_METADATA");
-
-                    registry.getAllBrokers().forEach(
-                            (brokerId, brokerMetadata) -> {
-
-                                response.append("|")
-                                        .append(brokerMetadata.brokerId())
-                                        .append(",")
-                                        .append(brokerMetadata.clusterName())
-                                        .append(",")
-                                        .append(brokerMetadata.host())
-                                        .append(",")
-                                        .append(brokerMetadata.clientPort())
-                                        .append(",")
-                                        .append(brokerMetadata.internalPort());
-                            }
-                    );
-
-                    writer.println(response);
-
-                } else {
-
-                    writer.println("ERROR|UNKNOWN_COMMAND");
+            String line;
+            while (running && (line = reader.readLine()) != null) {
+                JsonNode response;
+                try {
+                    JsonNode request = json.readTree(line);
+                    String type = request.path("type").asText();
+                    response = handler.handle(remoteBrokerId, type, request);
+                } catch (BrokerException e) {
+                    ObjectNode error = error(e.code(), e.getMessage());
+                    if (!e.details().isEmpty()) {
+                        error.set("details", json.valueToTree(e.details()));
+                    }
+                    response = error;
+                } catch (IllegalArgumentException e) {
+                    response = error(ErrorCode.INVALID_REQUEST, e.getMessage());
+                } catch (Exception e) {
+                    log.error("Inter-broker request from {} failed", remoteBrokerId, e);
+                    response = error(ErrorCode.INTERNAL_ERROR, e.getMessage() == null ? e.toString() : e.getMessage());
                 }
+                write(writer, response);
             }
-
-            System.out.println(
-                    "Broker " + remoteBrokerId
-                            + " disconnected from "
-                            + metadata.brokerId()
-            );
-
-        } catch (Exception e) {
-            System.err.println(
-                    "Inter-broker connection error: " + e.getMessage()
-            );
+        } catch (SocketException e) {
+            log.debug("Inter-broker connection from {} closed: {}", remoteBrokerId, e.getMessage());
+        } catch (IOException e) {
+            if (running) {
+                log.warn("Inter-broker connection error from {}: {}", remoteBrokerId, e.getMessage());
+            }
+        } finally {
+            connections.remove(socket);
         }
+    }
+
+    private ObjectNode error(ErrorCode code, String message) {
+        ObjectNode node = json.createObjectNode().put("type", "ERROR").put("code", code.name());
+        node.put("message", message == null ? code.name() : message);
+        return node;
+    }
+
+    private void write(Writer writer, JsonNode response) throws IOException {
+        writer.write(json.writeValueAsString(response));
+        writer.write('\n');
+        writer.flush();
+    }
+
+    @Override
+    public synchronized void close() {
+        running = false;
+        try {
+            if (serverSocket != null) {
+                serverSocket.close();
+            }
+        } catch (IOException e) {
+            log.debug("Error closing inter-broker server: {}", e.getMessage());
+        }
+        for (Socket socket : connections) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // closing anyway
+            }
+        }
+        connections.clear();
     }
 }

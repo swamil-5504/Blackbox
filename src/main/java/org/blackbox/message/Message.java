@@ -2,6 +2,10 @@ package org.blackbox.message;
 
 import java.util.Objects;
 
+/**
+ * Immutable message payload. The key is optional: a {@code null} key means the
+ * message is not associated with a partitioning key.
+ */
 public record Message(
         String key,
         String value,
@@ -9,7 +13,6 @@ public record Message(
 ) {
 
     public Message {
-        Objects.requireNonNull(key, "Message key cannot be null");
         Objects.requireNonNull(value, "Message value cannot be null");
     }
 

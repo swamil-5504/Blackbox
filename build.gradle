@@ -41,3 +41,10 @@ dependencies {
 tasks.named('test') {
     useJUnitPlatform()
 }
+tasks.withType(Test).configureEach {
+    testLogging {
+        events 'failed'
+        exceptionFormat 'full'
+        showStandardStreams = false
+    }
+}

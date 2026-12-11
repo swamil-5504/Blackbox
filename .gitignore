@@ -56,3 +56,7 @@ offsets/
 
 # Logs
 *.log
+# Frontend
+frontend/node_modules/
+logs/
+.run/

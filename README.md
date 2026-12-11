@@ -5,13 +5,19 @@
 ![Java](https://img.shields.io/badge/Java-25-orange?style=flat-square)
 ![Build](https://img.shields.io/badge/build-Gradle-02303A?style=flat-square)
 ![Transport](https://img.shields.io/badge/transport-TCP%20%2B%20JSON-blue?style=flat-square)
-![Status](https://img.shields.io/badge/status-active%20development-yellow?style=flat-square)
+![Frontend](https://img.shields.io/badge/console-React%20%2B%20Vite-61dafb?style=flat-square)
+![Replication](https://img.shields.io/badge/replication-leader%2Ffollower%20%2B%20ISR-2ea44f?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-JUnit%205-25a162?style=flat-square)
 
 BLACKBOX is a lightweight messaging broker written in Java. It is inspired by the core ideas behind Apache Kafka: **append-only partitioned logs**, **offset-based consumption**, **consumer groups**, and **broker-to-broker communication**.
 
 The project is built without a messaging framework. Its purpose is to implement and understand the mechanisms behind reliable messaging systems, incrementally evolving a single-broker message broker into a distributed event-streaming system.
 
-> **Current status:** The single-broker messaging features are implemented. The multi-broker foundation now includes persistent inter-broker connections, broker metadata exchange and synchronization, heartbeat-based broker health checks, failure detection, and reconnection attempts. **Message replication, leader election, and automatic data failover are not implemented.**
+> **Current status:** BLACKBOX runs as a replicated multi-broker cluster. Partitions have a leader and followers, writes are acknowledged according to `acks`, a controller elects new leaders when a broker fails, and logs are segmented, indexed, checksummed and subject to retention. Every broker also serves a JSON management API over HTTP. It is a learning project, not a consensus-backed production system: see [Current limitations](#current-limitations).
+
+![BLACKBOX console: overview of a healthy three-broker cluster under load](docs/screenshots/overview.png)
+
+<p align="center"><em>The web console served by every broker: cluster health, live throughput, and every partition's leader, in-sync replicas, high watermark and follower lag.</em></p>
 
 ---
 
@@ -20,32 +26,36 @@ The project is built without a messaging framework. Its purpose is to implement 
 1. [What BLACKBOX can do](#what-blackbox-can-do)
 2. [Features](#features)
 3. [Architecture](#architecture)
-4. [How it works](#how-it-works)
-5. [TCP API](#tcp-api)
-6. [Quick start](#quick-start)
-7. [End-to-end walkthrough](#end-to-end-walkthrough)
-8. [Runtime storage](#runtime-storage)
-9. [Design decisions](#design-decisions)
-10. [Current limitations](#current-limitations)
-11. [Implementation status and roadmap](#implementation-status-and-roadmap)
-12. [Technology stack](#technology-stack)
+4. [Web console](#web-console)
+5. [Fault tolerance in action](#fault-tolerance-in-action)
+6. [How it works](#how-it-works)
+7. [TCP API](#tcp-api)
+8. [Management HTTP API](#management-http-api)
+9. [Quick start](#quick-start)
+10. [End-to-end walkthrough](#end-to-end-walkthrough)
+11. [Testing](#testing)
+12. [Runtime storage](#runtime-storage)
+13. [Design decisions](#design-decisions)
+14. [Current limitations](#current-limitations)
+15. [Implementation status and roadmap](#implementation-status-and-roadmap)
+16. [Technology stack](#technology-stack)
 
 ---
 
 ## What BLACKBOX can do
 
-- Create topics with a configurable number of partitions.
-- Publish messages over TCP and receive the assigned partition and offset.
-- Fetch messages from a specific partition and offset.
-- Create consumer groups, subscribe them to topics, and add or remove consumers.
-- Rebalance topic partitions when consumer-group membership or subscriptions change.
-- Enforce consumer membership, subscription, and partition ownership during group fetches.
-- Persist consumer-group offsets and resume from committed positions.
-- Run multiple independent broker processes with separate client and internal ports.
-- Establish persistent broker-to-broker TCP connections.
-- Exchange broker metadata and merge metadata received from peers.
-- Monitor configured peers with periodic heartbeats.
-- Detect unavailable brokers and attempt to reconnect automatically.
+- Create and delete topics with a configurable number of partitions and a replication factor.
+- Replicate every partition from its leader to follower brokers and keep an in-sync replica set (ISR).
+- Acknowledge writes with `acks=0`, `acks=1` or `acks=all`, with `min.insync.replicas` enforcement.
+- Elect a new partition leader automatically when a broker fails, and truncate divergent records when a former leader rejoins.
+- Expose only committed records (below the high watermark) to consumers.
+- Route records to partitions by key hash (per-key ordering) or round-robin.
+- Deduplicate producer retries with producer IDs and sequence numbers.
+- Store partitions as segmented logs with sparse offset indexes, CRC32C checksums, torn-write recovery and time/size retention.
+- Run consumer groups with heartbeats, session timeouts, automatic expiry of dead members and rebalancing.
+- Persist consumer-group offsets and group registrations across restarts.
+- Forward requests to the partition leader from any broker; the Java client also talks to leaders directly.
+- Inspect cluster health, topics, replicas, consumer groups, throughput and events through a management HTTP API.
 
 ---
 
@@ -53,110 +63,94 @@ The project is built without a messaging framework. Its purpose is to implement 
 
 | Area | Implemented functionality |
 |---|---|
-| Persistent storage | Append-only binary partition logs using Java NIO `FileChannel`; sequential offsets; offset recovery when logs reopen |
-| Topics and partitions | Dynamic topic creation, one log file per partition, startup topic discovery and recovery, partition-numbering validation |
-| Producer | Thread-safe round-robin partition selection using `AtomicInteger`; returns the assigned partition and offset |
-| Consumer | Offset-based fetching, partition-specific retrieval, group-aware polling, explicit offset commits |
-| Offset management | Independent offsets per consumer group, JSON persistence, validation before commit, resume from committed position |
-| Consumer-group coordination | Group creation, consumer join/leave, subscriptions, duplicate-member prevention, round-robin assignment, automatic rebalancing |
-| Assignment-aware fetching | Validates group membership, topic subscription, and partition ownership before returning messages |
-| Client TCP server | Newline-delimited JSON protocol, one thread per client connection, structured error responses |
-| Inter-broker networking | Cluster handshake, broker identity and cluster-name validation, persistent peer connections, PING/PONG |
-| Broker metadata | Broker metadata model, in-memory registry, metadata exchange and registry synchronization between peers |
-| Broker health | Periodic heartbeat checks, `ALIVE` / `UNAVAILABLE` status tracking, reconnection attempts after peer failure |
+| Storage | Segmented append-only logs (`<baseOffset>.log` + sparse `.index`), CRC32C per record, truncation at the first corrupt record after an unclean shutdown, clean-shutdown checkpoint, time- and size-based retention, migration of the original single-file format |
+| Topics and partitions | Controller-managed topic creation and deletion, replica placement across brokers, durable versioned cluster metadata |
+| Replication | Leader/follower replicas, long-polling follower fetch, ISR shrink and expand, high watermark, leader epochs and epoch-based follower truncation |
+| Fault tolerance | Majority-gated controller, automatic leader election from the ISR, optional unclean leader election, controller failover |
+| Producer | Key-hash (murmur2) or round-robin partitioning, `acks` 0/1/all, forwarding to the leader, idempotent retries via producer ID and sequence |
+| Consumer | Offset fetches of committed records, group-aware polling, explicit offset commits validated against the log |
+| Consumer groups | Membership, subscriptions, heartbeats and session timeouts, round-robin assignment, generations and rebalance history, persisted registrations |
+| Client TCP API | Newline-delimited JSON, structured error codes with `retriable` flag and leader hints |
+| Java client | `BlackboxClient` (bootstrap discovery, leader cache) and `BlackboxProducer` (retries with backoff, idempotence, ordering) |
+| Inter-broker protocol | Authenticated handshake, persistent connections, heartbeats, metadata propagation, replica fetch, broker status exchange |
+| Observability | Management HTTP API, per-second throughput history, bounded event log, per-replica lag and ISR status |
 
 ---
 
 ## Architecture
 
-BLACKBOX separates message storage, topic management, producing, consuming, client networking, and cluster communication.
-
 ```text
-src/main/
-├── java/org/blackbox/
-│   ├── Main.java
-│   ├── message/
-│   │   └── Message.java
-│   ├── storage/
-│   │   └── PartitionLog.java
-│   ├── topic/
-│   │   └── TopicManager.java
-│   ├── producer/
-│   │   └── Producer.java
-│   ├── consumer/
-│   │   ├── Consumer.java
-│   │   ├── OffsetManager.java
-│   │   ├── ConsumerGroup.java
-│   │   ├── ConsumerGroupManager.java
-│   │   └── PartitionAssignor.java
-│   ├── network/
-│   │   └── BlackboxServer.java
-│   └── cluster/
-│       ├── BrokerMetadata.java
-│       ├── BrokerRegistry.java
-│       ├── ClusterConfig.java
-│       ├── HeartbeatMonitor.java
-│       ├── InterBrokerServer.java
-│       └── InterBrokerClient.java
-└── resources/
-    └── config/
-        └── cluster.properties
+src/main/java/org/blackbox/
+├── Main.java                     process entry point
+├── broker/                       Broker (wiring and lifecycle), BrokerConfig, TopicAdmin,
+│                                 BrokerRequestHandler (inter-broker dispatch), BrokerStatusReport
+├── storage/                      PartitionLog, LogSegment, OffsetIndex, RecordCodec, RecordReader,
+│                                 LogRecord, LogConfig, LegacyLogMigrator
+├── topic/                        TopicManager (local partition storage), TopicPartition
+├── cluster/                      ClusterConfig, ClusterController, MetadataManager, ClusterMetadata,
+│                                 TopicMetadata, PartitionMetadata, BrokerRegistry, BrokerMetadata,
+│                                 HeartbeatMonitor, InterBrokerServer, InterBrokerClient
+├── replication/                  ReplicaManager, ReplicaFetcherManager
+├── producer/                     Producer (broker-side produce path), Partitioner
+├── consumer/                     Consumer, OffsetManager, ConsumerGroup, ConsumerGroupManager,
+│                                 PartitionAssignor
+├── network/                      BlackboxServer (client TCP API)
+├── http/                         ManagementHttpServer (management HTTP API)
+├── client/                       BlackboxClient, BlackboxProducer (Java client library)
+├── events/                       EventLog
+├── metrics/                      BrokerStats
+└── common/                       ErrorCode, BrokerException
+frontend/                         React console (Vite); builds into src/main/resources/web
+scripts/                          start-cluster.ps1, stop-cluster.ps1
 ```
 
 ### Component responsibilities
 
 | Component | Responsibility |
 |---|---|
-| `Message` | Immutable message representation |
-| `PartitionLog` | Binary append-only message storage and sequential offset management |
-| `TopicManager` | Topic creation, partition management, and startup recovery |
-| `Producer` | Message publishing and partition selection |
-| `Consumer` | Message fetching and group-aware consumption |
-| `OffsetManager` | Persistent consumer-group offset tracking |
-| `ConsumerGroup` | Group membership and topic-specific partition assignments |
-| `ConsumerGroupManager` | Group lifecycle, membership, subscriptions, and rebalancing |
-| `PartitionAssignor` | Round-robin partition distribution |
-| `BlackboxServer` | Client-facing TCP communication and request routing |
-| `BrokerMetadata` | Immutable broker identity and network metadata |
-| `BrokerRegistry` | In-memory broker metadata and broker-status registry |
-| `ClusterConfig` | Loads and validates cluster configuration |
-| `InterBrokerServer` | Accepts and handles broker-to-broker requests |
-| `InterBrokerClient` | Establishes, maintains, and reconnects peer connections |
-| `HeartbeatMonitor` | Periodically checks broker health and synchronizes peer metadata |
-| `Main` | Application initialization, dependency wiring, and lifecycle management |
+| `Broker` | Builds and starts every component of one broker process and shuts them down in reverse order |
+| `PartitionLog` | Segmented log for one partition replica: append, read, truncate, retention, leader-epoch cache, producer state |
+| `TopicManager` | Local partition directories, startup discovery and legacy-format migration |
+| `ClusterController` | Runs on every broker; the active one assigns replicas, elects leaders, commits ISR changes and publishes metadata |
+| `MetadataManager` | This broker's durable copy of the versioned cluster metadata, with change listeners |
+| `ReplicaManager` | Leader and follower state of local replicas: high watermark, ISR proposals, delayed `acks=all` completion, retention |
+| `ReplicaFetcherManager` | One fetcher thread per peer, pulling records for partitions that peer leads |
+| `Producer` / `Consumer` | Broker-side produce and fetch paths; forward to the leader when this broker is not it |
+| `ConsumerGroupManager` | Group lifecycle, heartbeats, expiry and rebalancing |
+| `HeartbeatMonitor` | Peer liveness, reconnection and broker metadata sync |
+| `BlackboxServer` | Client-facing TCP API |
+| `ManagementHttpServer` | JSON management API over HTTP |
+| `BlackboxClient` / `BlackboxProducer` | Java client with leader discovery, retries and idempotence |
 
-### Client request flow
+### Request flow
 
 ```mermaid
 flowchart TD
-    C[Client application] -->|TCP / newline-delimited JSON| S[BlackboxServer]
+    C[Client] -->|TCP JSON| S[BlackboxServer]
+    A[Operator / dashboard] -->|HTTP JSON| H[ManagementHttpServer]
     S --> P[Producer]
     S --> CO[Consumer]
     S --> GM[ConsumerGroupManager]
-    P --> TM[TopicManager]
-    CO --> TM
-    CO --> OM[OffsetManager]
-    TM --> PL[(PartitionLog)]
-    OM --> OJ[(Group offset JSON)]
-    GM --> CG[ConsumerGroup]
-    GM --> PA[PartitionAssignor]
-    PA --> CG
+    H --> P
+    H --> CO
+    P -->|leader here| RM[ReplicaManager]
+    P -->|leader elsewhere| IB[InterBrokerClient]
+    CO --> RM
+    RM --> PL[(PartitionLog segments)]
+    F[ReplicaFetcherManager] -->|REPLICA_FETCH| IB
+    F --> RM
+    CC[ClusterController] --> MM[MetadataManager]
+    MM --> RM
 ```
 
-Messages are stored in partition-specific append-only logs. Consumer-group progress is stored separately in offset files. Group membership and partition assignments are maintained in memory and recalculated when members or subscriptions change.
-
-> **Persistence distinction:** consumer offsets survive broker restarts. Consumer-group membership and assignments are in memory and must be recreated through the TCP API after a restart.
-
 ### Multi-broker topology
-
-The current local cluster uses three independent broker processes. Each process has its own data and offset directories.
 
 ```mermaid
 flowchart LR
     subgraph Cluster["Cluster: blackbox-local"]
-        B1["Broker 1<br/>client 9092<br/>internal 19092"]
-        B2["Broker 2<br/>client 9093<br/>internal 19093"]
-        B3["Broker 3<br/>client 9094<br/>internal 19094"]
+        B1["Broker 1<br/>client 9092<br/>internal 19092<br/>http 8081"]
+        B2["Broker 2<br/>client 9093<br/>internal 19093<br/>http 8082"]
+        B3["Broker 3<br/>client 9094<br/>internal 19094<br/>http 8083"]
     end
     B1 <--> B2
     B2 <--> B3
@@ -166,13 +160,88 @@ flowchart LR
     C --> B3
 ```
 
-- Clients connect through a broker's **client port**.
-- Brokers communicate with peers through their **internal port**.
-- Each broker maintains its own local message logs and consumer-offset files.
-- Broker metadata is exchanged between peers and merged into each broker's in-memory registry.
-- Heartbeat checks track whether configured peers are reachable.
+- Clients connect through any broker's **client port**; requests for a partition led elsewhere are forwarded (or, with the Java client, sent to the leader directly).
+- Brokers exchange heartbeats, metadata and replicated records over the **internal port**.
+- The **HTTP port** is optional (`<broker>.http-port`, `0` disables it).
 
-**Important:** metadata synchronization does not replicate topics, messages, partition logs, or consumer offsets. The brokers are still independent storage nodes.
+---
+
+## Web console
+
+Every broker with an `http-port` serves a React console (and the [management HTTP API](#management-http-api)) on that port. Any broker shows the whole cluster: it collects the status of its peers over the internal protocol. If the broker serving the page goes down, the console switches to another broker's HTTP port on its own.
+
+| Light | Dark |
+|---|---|
+| ![Overview, light theme](docs/screenshots/overview.png) | ![Overview, dark theme](docs/screenshots/overview-dark.png) |
+
+**Overview.** Brokers alive and quorum, the active controller, under-replicated and offline partition counts, produce and consume rates, and a live chart of records per second produced, consumed and replicated across the cluster, with a table view. Each broker card shows how many partitions it leads and follows, its counters, uptime, heartbeat age and latency. The partition table lists every partition's leader, leader epoch, replicas (leader solid, in-sync filled, out-of-sync dashed), log start, high watermark, log end, worst follower lag, size on disk and segment count.
+
+**Topics.** Create topics with a partition count and replication factor, see committed records and size per topic, browse or delete them.
+
+![Topics view](docs/screenshots/topics.png)
+
+**Messages.** Produce records with a key, explicit partition and `acks` level, singly or in bursts of up to 5,000. Browse any partition by offset; JSON values are pretty-printed, and paging follows the high watermark.
+
+![Messages view: produce form and partition browser](docs/screenshots/messages.png)
+
+**Consumer groups.** Members with their last heartbeat, generation and session timeout, which consumer owns which partition, committed offsets against the high watermark (lag), and the recent rebalance history.
+
+![Consumer groups view](docs/screenshots/consumer-groups.png)
+
+**Events.** Broker failures and recoveries, leader elections, ISR shrink and expand, rebalances, retention and topic changes from all brokers, filterable by severity, category and broker.
+
+The console is written in React and built with Vite (`frontend/`). The build output is committed under `src/main/resources/web`, so building and running the broker needs only Java:
+
+```bash
+cd frontend
+npm install
+npm run dev     # http://localhost:5173 with hot reload, proxies /api to broker-1
+npm run build   # writes src/main/resources/web
+```
+
+---
+
+## Fault tolerance in action
+
+The screenshots below are from a real run: `demo-traffic.ps1` was producing about 30 records per second with `acks=all` and a consumer group was reading, when broker-3, the leader of `orders-1`, was stopped with `.\scripts\stop-cluster.ps1 -Brokers broker-3`.
+
+![Overview while broker-3 is down: 2 of 3 brokers alive, 4 under-replicated partitions, orders-1 now led by broker-2 at epoch 2](docs/screenshots/failover.png)
+
+```mermaid
+sequenceDiagram
+    participant B3 as broker-3 (leader of orders-1, epoch 1)
+    participant B1 as broker-1 (controller)
+    participant B2 as broker-2 (follower of orders-1)
+    participant C as Producers
+    Note over B3: process stopped (log end 1864)
+    B1->>B3: PING fails for 6 s
+    B1->>B1: broker-3 UNAVAILABLE, shrink ISRs
+    B1->>B1: orders-1 elect broker-2 from the ISR at epoch 2
+    B1->>B2: UPDATE_METADATA
+    B2->>B2: leader of orders-1 at epoch 2 (high watermark 1864)
+    C->>B2: retries reach the new leader, writes continue
+    Note over B3: restarted
+    B3->>B3: briefly assumes its old epoch-1 role from local metadata
+    B1->>B3: UPDATE_METADATA (epoch 2)
+    B3->>B2: EPOCH_END_OFFSET for epoch 1, truncate if diverged
+    B3->>B2: REPLICA_FETCH until caught up
+    B1->>B1: ISR expand, broker-3 back in sync
+```
+
+1. **Detection.** Peers stop getting `PONG` from broker-3. After `broker.session.timeout.ms` (6 s) it is `UNAVAILABLE`: red card, `2 / 3` brokers alive.
+2. **Election.** The controller (broker-1: the lowest-ID live broker, with a majority) removes broker-3 from every ISR and elects broker-2, an in-sync replica, as leader of `orders-1`, bumping the leader epoch from 1 to 2. Partitions where broker-3 was only a follower keep their leader but are now **under-replicated** (amber rows, `broker-3 · out`). No partition goes offline.
+3. **No data loss.** broker-3 stopped with log end offset 1864. broker-2 took over with a high watermark of 1864: every record that was ever acknowledged with `acks=all` or shown to a consumer was already on it, and writes continued from there (the high watermark kept rising to 1891 and beyond while broker-3 was down).
+4. **Clients keep going.** Producers that hit the old leader get a connection error or `NOT_LEADER`, refresh metadata and retry on broker-2. Idempotent producers do not create duplicates. The throughput chart shows a short dip, then recovery.
+5. **Fencing on return.** When broker-3 restarts it first loads its own last known metadata and briefly acts as leader at epoch 1; as soon as the cluster metadata (epoch 2) arrives it becomes a follower. Anything it might have written at the old epoch could never be committed: the rest of the cluster only accepts the higher epoch.
+6. **Catch-up.** broker-3 asks broker-2 where epoch 1 ended, truncates anything beyond that, fetches the rest and is re-admitted to the ISR. Within seconds every partition is healthy again.
+
+The event log records each step:
+
+![Events view: broker-3 unavailable, ISR shrink, leader election, broker-3 restart and fencing, ISR expand](docs/screenshots/events.png)
+
+Read bottom to top: the consumer group rebalances as its two members join, then broker-3 misses heartbeats, ISRs shrink, broker-2 is elected leader of `orders-1` at epoch 2, broker-3 restarts, becomes a follower at epoch 2, and the ISRs expand back to three replicas.
+
+These scenarios are also covered by automated integration tests that run real brokers in-process (see [Testing](#testing)).
 
 ---
 
@@ -180,47 +249,34 @@ flowchart LR
 
 ### 1. Storage and offsets
 
-Each topic contains one or more partitions. Every partition has its own log file and independent offset sequence.
+Each partition replica is a directory of segments:
 
 ```text
-data/
-└── orders/
-    ├── partition-0.log
-    ├── partition-1.log
-    └── partition-2.log
+data/<broker>/orders/partition-0/
+├── 00000000000000000000.log      records with offsets 0 ..
+├── 00000000000000000000.index    sparse offset → byte position index
+├── 00000000000000052113.log      next segment, rolled at log.segment.bytes
+├── 00000000000000052113.index
+└── log-state.json                clean-shutdown checkpoint (epochs, producer state)
 ```
 
-Example:
+Each record is framed as `length | crc32c | magic | offset | timestamp | leaderEpoch | sequence | producerId | key | value`. After an unclean shutdown every segment is scanned and truncated at the first record whose checksum or offset is invalid, so a torn write never hides earlier records. Retention deletes whole segments older than `log.retention.ms` or beyond `log.retention.bytes`.
 
-| Partition | Offset | Message |
-|---:|---:|---|
-| 0 | 0 | Order created |
-| 0 | 1 | Payment received |
-| 1 | 0 | Order dispatched |
-| 2 | 0 | Order cancelled |
+Offsets are local to a partition, and an offset always means "the next record to read".
 
-Offsets are local to a partition. Therefore, offset `0` can exist in every partition.
+Logs in the original single-file format (`partition-N.log`) are migrated to segments on startup; the old file is kept with a `.migrated` suffix.
 
-Messages are appended using binary serialization. When a partition log is reopened, `PartitionLog` scans existing records to recover the next offset. `TopicManager` rediscovers topics and validates partition numbering during startup.
+### 2. Producer partitioning and acknowledgements
 
-**Why append-only logs?** Sequential writes are straightforward and efficient, offsets are easy to manage, and recovery can rebuild the next write position from existing records.
+With the default `key-hash` partitioner, records with the same key always land in the same partition (murmur2 hash), which preserves per-key ordering. Records without a key, or every record with `round-robin`, are spread across partitions.
 
-### 2. Producer partition selection
+| `acks` | The producer is answered when |
+|---|---|
+| `0` | Immediately; no response is sent (TCP) |
+| `1` | The leader has appended the record |
+| `all` | Every ISR member has the record (the high watermark passed it); refused with `NOT_ENOUGH_REPLICAS` while the ISR is smaller than `min.insync.replicas` |
 
-The producer currently uses round-robin partition selection backed by an `AtomicInteger`.
-
-```text
-Message 1 → Partition 0
-Message 2 → Partition 1
-Message 3 → Partition 2
-Message 4 → Partition 0
-Message 5 → Partition 1
-Message 6 → Partition 2
-```
-
-The publish response includes the selected partition and offset.
-
-> Message keys are stored, but are not currently used to select partitions. The current strategy is round-robin, not key-hash partitioning.
+Records carrying a `producerId` and `sequence` are deduplicated by the leader: a retry of a record already written returns the original offset with `"duplicate": true`.
 
 ### 3. Consumer groups and rebalancing
 
@@ -260,7 +316,7 @@ consumer-3 → [1, 3, 5]
 
 Assignments are stored per topic and can be queried with `GET_ASSIGNMENTS`.
 
-> Consumer heartbeats are not implemented yet. If a consumer crashes without sending `LEAVE_GROUP`, it remains registered until it is explicitly removed.
+> Consumers send `HEARTBEAT` (fetches and assignment queries also count). A consumer that shows no liveness for `consumer.session.timeout.ms` is removed and the group rebalances. Group IDs and subscriptions are persisted; members must rejoin after a broker restart.
 
 ### 4. Assignment-aware fetching
 
@@ -310,9 +366,7 @@ Because commits are explicit, a consumer that crashes after processing a message
 
 #### Cluster configuration
 
-All broker processes load the same resource:
-
-`src/main/resources/config/cluster.properties`
+All broker processes load the same file, `src/main/resources/config/cluster.properties` (or the file named by `-Dblackbox.config` / `BLACKBOX_CONFIG`):
 
 ```properties
 cluster.name=blackbox-local
@@ -320,47 +374,54 @@ cluster.name=blackbox-local
 broker-1.host=localhost
 broker-1.port=9092
 broker-1.internal-port=19092
+broker-1.http-port=8081
 
 broker-2.host=localhost
 broker-2.port=9093
 broker-2.internal-port=19093
+broker-2.http-port=8082
 
 broker-3.host=localhost
 broker-3.port=9094
 broker-3.internal-port=19094
+broker-3.http-port=8083
+
+# optional tuning, defaults shown
+# default.replication.factor=3
+# min.insync.replicas=2
+# default.acks=1
+# producer.partitioner=key-hash
+# broker.heartbeat.interval.ms=2000
+# broker.session.timeout.ms=6000
+# replica.lag.time.max.ms=10000
+# log.segment.bytes=1048576
+# log.retention.ms=604800000
 ```
 
-| Broker | Client port | Internal port |
-|---|---:|---:|
-| broker-1 | 9092 | 19092 |
-| broker-2 | 9093 | 19093 |
-| broker-3 | 9094 | 19094 |
-
-The client and internal ports separate application traffic from cluster communication.
+| Broker | Client port (TCP API) | Internal port (brokers) | HTTP port (console + API) |
+|---|---:|---:|---:|
+| broker-1 | 9092 | 19092 | 8081 |
+| broker-2 | 9093 | 19093 | 8082 |
+| broker-3 | 9094 | 19094 | 8083 |
 
 #### Handshake and persistent connections
 
-A broker initiates a connection to a peer's internal port and sends a handshake containing its broker ID and cluster name.
+A broker opens a TCP connection to a peer's internal port and sends a JSON handshake with its broker ID and cluster name. Every later request on that connection is a JSON line with a `type`.
 
-```text
-Broker 1                         Broker 2
-   |                                 |
-   |--- HANDSHAKE|broker-1|... ----->|
-   |<-- HANDSHAKE_OK|broker-2|... ---|
-   |                                 |
-   |------------- PING ------------>|
-   |<------------ PONG --------------|
+```mermaid
+sequenceDiagram
+    participant B1 as broker-1
+    participant B2 as broker-2
+    B1->>B2: {"type":"HANDSHAKE","brokerId":"broker-1","clusterName":"blackbox-local"}
+    B2->>B1: {"type":"HANDSHAKE_OK","brokerId":"broker-2"}
+    loop every heartbeat interval
+        B1->>B2: PING
+        B2->>B1: PONG (with metadata version)
+    end
+    B1->>B2: REPLICA_FETCH / UPDATE_METADATA / CONTROLLER_REQUEST / BROKER_STATUS ...
 ```
 
-The receiving broker validates the handshake format, cluster name, and remote broker identity. Self-connections and cross-cluster connections are rejected.
-
-After a successful handshake, the TCP connection remains open and is reused for requests such as:
-
-- `PING`
-- `GET_METADATA`
-- `GET_CLUSTER_METADATA`
-
-Startup connection attempts use retries so brokers can be started in different orders.
+The receiving broker rejects malformed handshakes, other clusters, unknown broker IDs and self-connections. Connections are pooled and reused; a broken connection is discarded and re-established on the next request, so brokers can start in any order.
 
 #### Broker metadata exchange
 
@@ -371,44 +432,22 @@ Each broker has a `BrokerMetadata` record containing:
 - Host
 - Client port
 - Internal port
+- HTTP port (`0` when the management API is disabled)
 
 `BrokerRegistry` stores known broker metadata and each broker's current status. When a broker requests `GET_CLUSTER_METADATA` from a peer, the peer returns the metadata entries currently held in its registry. The receiving broker merges those entries into its own registry.
 
-This is **in-memory metadata synchronization**. It does not create shared storage or replicate topic and message data.
+This registry covers broker identities and health only. Topic, partition and leadership metadata is handled separately by the controller and `MetadataManager` (see [Controller and failover](#8-controller-and-failover)).
 
 #### Heartbeat monitoring and recovery
 
-`HeartbeatMonitor` periodically checks each configured remote broker using the persistent inter-broker connection.
+`HeartbeatMonitor` pings every configured peer every `broker.heartbeat.interval.ms` (2 s by default):
 
-Current behavior:
+1. A successful `PING` marks the peer `ALIVE`, records its latency and metadata version, and merges its broker metadata.
+2. A failed `PING` is also a reconnection attempt: the broken connection is dropped and the next ping reconnects.
+3. A peer that has not answered for `broker.session.timeout.ms` (6 s by default) is marked `UNAVAILABLE` and a `BROKER_UNAVAILABLE` event is recorded.
+4. When it answers again it is marked `ALIVE` and a `BROKER_RECOVERED` event is recorded.
 
-1. Send `PING` to a configured peer.
-2. If the peer responds, mark it `ALIVE`.
-3. Request the peer's cluster metadata and merge the received entries into the local registry.
-4. If the peer does not respond, attempt to reconnect using its configured host and internal port.
-5. If reconnection fails, mark the peer `UNAVAILABLE`.
-6. If reconnection succeeds, register the recovered metadata, mark the peer `ALIVE`, and synchronize metadata again.
-
-The heartbeat monitor currently runs every **5 seconds**.
-
-Example log messages:
-
-```text
-PING successful: broker-2
-Broker broker-2 status: ALIVE
-Synchronized cluster metadata from broker-2. Received 3 broker entries.
-
-Broker broker-2 is not responding. Attempting reconnection...
-Broker broker-2 status: UNAVAILABLE
-Reconnection to broker-2 failed: Connection refused
-
-Persistent connection established with broker-2
-Broker broker-2 status: ALIVE
-```
-
-The behavior above was tested in the local three-broker setup by stopping broker 2, observing broker 1 mark it unavailable while broker 3 remained reachable, and then restarting broker 2 and observing it return to `ALIVE`.
-
-> This is broker availability detection and connection recovery, not data failover. If a broker is unavailable, BLACKBOX does not currently redirect its messages to another broker.
+Broker status feeds the controller: an `UNAVAILABLE` broker is removed from the ISRs, and partitions it led get a new leader (see [Fault tolerance in action](#fault-tolerance-in-action)).
 
 ---
 
@@ -420,18 +459,24 @@ Clients connect to the broker's **client port** and send one JSON object per lin
 
 | Command | Description |
 |---|---|
-| `CREATE_TOPIC` | Creates a topic with a specified partition count |
-| `PUBLISH` | Publishes a message to a topic |
-| `FETCH` | Reads from a partition at a specified offset |
-| `FETCH_GROUP` | Reads from a group's committed offset after validating membership, subscription, and ownership |
+| `CREATE_TOPIC` | Creates a topic (`partitions`, optional `replicationFactor`) |
+| `DELETE_TOPIC` | Deletes a topic on every broker |
+| `LIST_TOPICS` | Lists topic names |
+| `METADATA` | Brokers, controller, topics with leaders, replicas and ISRs |
+| `PUBLISH` | Publishes a record (`key`, `value`, optional `partition`, `acks`, `producerId`, `sequence`, `partitioner`) |
+| `FETCH` | Reads committed records from a partition at an offset |
+| `FETCH_GROUP` | Reads from a group's committed offset after validating membership, subscription and ownership |
 | `COMMIT_OFFSET` | Commits the next offset for a consumer group |
 | `CREATE_GROUP` | Creates a consumer group |
-| `JOIN_GROUP` | Adds a consumer to a group and triggers rebalancing |
+| `JOIN_GROUP` | Adds a consumer to a group and triggers rebalancing; returns the session timeout |
+| `HEARTBEAT` | Keeps a consumer's membership alive |
 | `LEAVE_GROUP` | Removes a consumer and triggers rebalancing |
 | `SUBSCRIBE` | Subscribes a group to a topic and triggers rebalancing |
 | `GET_ASSIGNMENTS` | Returns a consumer's partition assignments for a topic |
 
-The commands above are the client-facing API. Inter-broker commands such as `PING`, `GET_METADATA`, and `GET_CLUSTER_METADATA` use the separate internal TCP protocol.
+Errors have the form `{"status":"ERROR","errorCode":"NOT_LEADER","retriable":true,"message":...}`. `NOT_LEADER` errors also carry `leader`, `leaderHost` and `leaderPort`.
+
+Inter-broker commands (`PING`, `UPDATE_METADATA`, `CONTROLLER_REQUEST`, `REPLICA_FETCH`, `EPOCH_END_OFFSET`, `BROKER_STATUS`, ...) use the separate internal port.
 
 ### Request examples
 
@@ -555,6 +600,38 @@ Example response:
 
 ---
 
+## Management HTTP API
+
+When a broker has an `http-port`, it serves a JSON API. Every broker serves the whole API; `/api/cluster/status` collects the status of every broker over the internal protocol.
+
+| Method and path | Description |
+|---|---|
+| `GET /api/health` | Liveness, controller, metadata version, uptime |
+| `GET /api/config` | Effective broker settings |
+| `GET /api/cluster` | Brokers with health, controller, quorum, under-replicated and offline partition counts |
+| `GET /api/status` | This broker's status report: counters, replicas with follower lag, groups, recent events |
+| `GET /api/cluster/status` | Status reports of every broker; unreachable brokers are reported with an `error` |
+| `GET /api/metrics?seconds=60` | Totals and per-second produced/consumed/replicated history |
+| `GET /api/events?limit=100` | Recent events (failures, elections, ISR changes, rebalances) |
+| `GET /api/groups` | Consumer groups coordinated by this broker |
+| `GET /api/topics` | All topics with partition leaders, replicas and ISRs |
+| `POST /api/topics` | Create a topic: `{"name":"orders","partitions":3,"replicationFactor":3}` → `201` |
+| `GET /api/topics/{topic}` | One topic with per-partition log start, high watermark and log end offsets |
+| `DELETE /api/topics/{topic}` | Delete a topic |
+| `POST /api/topics/{topic}/messages` | Publish: `{"value":"...","key":"...","partition":0,"acks":"all"}` |
+| `GET /api/topics/{topic}/partitions/{p}/messages?offset=0&limit=100` | Read committed records |
+
+Errors use the TCP error body with an HTTP status: `400` invalid request, `404` unknown topic/partition/group, `409` topic exists, `503` retriable cluster conditions, `504` timeout. `Access-Control-Allow-Origin` is set from `http.cors.allowed.origin` (default `*`).
+
+```bash
+curl localhost:8081/api/cluster
+curl -X POST localhost:8081/api/topics -d '{"name":"orders","partitions":3}'
+curl -X POST localhost:8081/api/topics/orders/messages -d '{"key":"order-1","value":"created"}'
+curl "localhost:8082/api/topics/orders/partitions/0/messages?offset=0"
+```
+
+---
+
 ## Quick start
 
 ### Prerequisites
@@ -583,6 +660,26 @@ Linux/macOS:
 ./gradlew clean build
 ```
 
+### Start the cluster and open the console (Windows)
+
+```powershell
+.\scripts\start-cluster.ps1            # builds, starts broker-1..3 in the background
+start http://localhost:8081            # web console (any broker: 8081, 8082, 8083)
+.\scripts\stop-cluster.ps1 -Brokers broker-2   # stop one broker to watch failover
+.\scripts\start-cluster.ps1 -Brokers broker-2 -NoBuild   # bring it back
+.\scripts\stop-cluster.ps1             # stop everything
+```
+
+Logs go to `logs/<broker>.log`.
+
+To see the console come alive, generate traffic: producers writing to `orders` and `payments` at a rate that rises and falls, plus a two-member consumer group `billing` that polls and commits.
+
+```powershell
+.\scripts\demo-traffic.ps1 -Seconds 300
+```
+
+On Linux or macOS, start each broker with `./gradlew installDist` and `build/install/Blackbox/bin/Blackbox broker-1 9092 data/broker-1 offsets/broker-1` (and likewise for broker-2 and broker-3).
+
 ### Run one broker
 
 Run `org.blackbox.Main` from IntelliJ. With no arguments, it uses the default broker ID, client port, data directory, and offset directory. The corresponding broker must exist in `cluster.properties`.
@@ -603,7 +700,9 @@ Configure three IntelliJ run configurations:
 | broker-2 | `broker-2 9093 data/broker-2 offsets/broker-2` |
 | broker-3 | `broker-3 9094 data/broker-3 offsets/broker-3` |
 
-Start all three processes. Each process loads the shared cluster configuration, starts its client-facing and internal servers, connects to configured peers, and starts its heartbeat monitor.
+Start all three processes. Each broker connects to its peers; once a majority is up the controller becomes active and topics can be created. Stopping a broker moves leadership of its partitions to another in-sync replica.
+
+Cluster-wide settings live in `cluster.properties` next to the broker addresses, for example `default.replication.factor`, `min.insync.replicas`, `default.acks`, `producer.partitioner`, `log.segment.bytes`, `log.retention.ms`, `consumer.session.timeout.ms` and `unclean.leader.election`. Point `-Dblackbox.config=<file>` (or `BLACKBOX_CONFIG`) at a file on disk to use your own. `GET /api/config` shows the effective values.
 
 ### Send a first request
 
@@ -649,18 +748,35 @@ A sample workflow using the client-facing API:
 12. LEAVE_GROUP      consumer-2 leaves and assignments are recalculated
 ```
 
-For the multi-broker workflow:
+For the replication and failover workflow:
 
 ```text
-1. Start broker-1, broker-2, and broker-3.
-2. Confirm that each broker establishes peer connections.
-3. Confirm PING/PONG requests succeed.
-4. Confirm metadata synchronization reports the known broker entries.
-5. Stop broker-2.
-6. Confirm the other brokers detect the unavailable peer.
-7. Restart broker-2.
-8. Confirm the connection is re-established and its status returns to ALIVE.
+1. Start broker-1, broker-2 and broker-3.
+2. CREATE_TOPIC orders with 3 partitions and replication factor 3.
+3. PUBLISH with acks=all; GET /api/topics/orders shows equal high watermarks.
+4. Stop the leader of partition 0.
+5. GET /api/cluster shows the broker UNAVAILABLE; the partition has a new leader and a smaller ISR.
+6. Keep publishing: clients are redirected to the new leader.
+7. Restart the stopped broker: it truncates to the new leader, catches up and rejoins the ISR.
 ```
+
+---
+
+## Testing
+
+```bash
+./gradlew test        # or .\gradlew.bat test
+```
+
+| Suite | What it covers |
+|---|---|
+| `PartitionLogTest` | Appends, reads, segment rolling, index lookups, recovery from torn writes, truncation, retention, leader-epoch cache, producer deduplication |
+| `TopicManagerTest` | Topic discovery, reserved names, migration of the original single-file log format |
+| `ConsumerGroupManagerTest` | Membership, subscriptions, assignment, rebalancing, heartbeat expiry, persisted groups |
+| `ReplicationIntegrationTest` | Real 3-broker clusters in-process: `acks=all` replication to every follower, `acks` 0/1/all with ISR shrink and expand, committed-only reads, leader failover without data loss, truncation of an old leader's unreplicated records |
+| `ManagementHttpServerTest` | The HTTP API end to end (topic lifecycle, produce and fetch, cluster status, errors, unreachable peers) and serving the console |
+
+`TestCluster` starts brokers on free ports with their own temporary directories, so integration tests run in parallel with nothing else to set up.
 
 ---
 
@@ -668,34 +784,20 @@ For the multi-broker workflow:
 
 Runtime directories are created automatically and should not be committed to Git.
 
-### Single broker
-
 ```text
-Blackbox/
-├── data/
-│   └── <topic>/partition-<n>.log
-└── offsets/
-    └── <group-id>.json
+data/<broker>/
+├── __cluster/
+│   ├── metadata.json             latest cluster metadata version seen by this broker
+│   └── high-watermarks.json      high watermark checkpoint
+└── <topic>/
+    ├── topic.id                  ties local data to the cluster topic ID
+    └── partition-<n>/            segments, indexes, log-state.json
+offsets/<broker>/
+├── <group-id>.json               committed offsets {"topic": {"partition": nextOffset}}
+└── groups/registry.json          group IDs and subscriptions
 ```
 
-### Multiple brokers
-
-```text
-Blackbox/
-├── data/
-│   ├── broker-1/
-│   ├── broker-2/
-│   └── broker-3/
-└── offsets/
-    ├── broker-1/
-    ├── broker-2/
-    └── broker-3/
-```
-
-- `data/` contains the broker's local partition logs.
-- `offsets/` contains the broker's local consumer-group offset files.
-- Each broker has independent storage.
-- Deleting a broker's data and offset directories resets that broker's local persisted state.
+Deleting a broker's directories resets that broker; on restart it re-replicates its partitions from their leaders.
 
 ---
 
@@ -703,37 +805,27 @@ Blackbox/
 
 | Decision | Reason / trade-off |
 |---|---|
-| Append-only logs | Simple sequential writes and recovery; log retention and segmentation are future work |
-| One log per partition | Independent partition storage and offsets; many partitions create many files |
-| Offset means next message to read | Avoids ambiguity when resuming after a restart |
-| Explicit offset commits | Supports at-least-once processing; duplicates are possible if a crash occurs before commit |
-| Round-robin producer | Simple distribution; does not preserve key-based partition affinity |
-| Group state in memory, offsets on disk | Offsets persist, while membership and assignments must be recreated after restart |
+| Segmented logs with sparse indexes | Retention deletes whole files and seeks are cheap; more files per partition |
+| CRC32C per record | Recovery can tell a torn write from valid data; costs 4 bytes and a checksum per record |
+| Pull-based replication | Followers control their pace and leaders learn follower progress from fetches, as in Kafka |
+| High watermark visibility | Consumers never see records that could be lost in a failover |
+| Majority-gated, lowest-ID controller | Simple, deterministic and avoids minority-side elections; not linearizable |
+| Leader epochs | Let a returning broker discard records the new leader never had |
+| Idempotent producer sequences | Retries after timeouts or failover do not create duplicates |
 | JSON over newline-delimited TCP | Easy to inspect and test manually; less compact than a binary protocol |
-| Thread per client connection | Simple concurrency model; may not scale to very high connection counts |
-| Separate client and internal ports | Separates application requests from broker-to-broker traffic |
-| Persistent peer connections | Avoids reconnecting for each inter-broker request |
-| In-memory broker registry | Simple metadata exchange; not durable or consensus-backed |
-| Periodic heartbeat checks | Detects unavailable configured peers and triggers reconnection; does not provide data failover |
+| Group coordination per broker | Simple; a group must be used through the same broker |
+| JDK `HttpServer` for management | No extra dependency; adequate for operational traffic, not for high request rates |
 
 ---
 
 ## Current limitations
 
-These are current implementation boundaries:
-
-- **No message replication.** Each broker stores only messages published to that broker.
-- **No leader election.** There is no leader/follower partition model.
-- **No data failover.** A broker becoming unavailable does not cause its messages to be served by another broker.
-- **No shared topic storage.** Topic creation and partition logs are local to each broker.
-- **Metadata is in memory.** Broker registry information is not persisted and is rebuilt through peer communication after startup.
-- **Static broker configuration.** Heartbeat monitoring checks brokers listed in `cluster.properties`; this is not dynamic service discovery.
-- **No consumer heartbeats.** A crashed consumer remains registered until explicitly removed.
-- **Group membership and assignments are in memory.** They must be recreated after a broker restart.
-- **Round-robin partitioning only.** Message keys are not used to select partitions.
-- **No log segmentation, indexing, or retention.** Each partition currently uses a single growing log file.
-- **No authentication or encryption.** Neither client nor internal TCP traffic is secured.
-- **Simple internal wire format.** Metadata responses use delimiter-separated fields and are not designed for arbitrary values containing those delimiters.
+- **No consensus.** The controller is chosen from heartbeat views, not by Raft or ZooKeeper; brief dual controllers are possible under asymmetric partitions.
+- **Static membership.** Brokers are listed in `cluster.properties`; there is no dynamic join, partition reassignment or rebalancing of leaders.
+- **Broker-local consumer groups.** A group and its offsets live on the broker the clients use for it; they are not replicated.
+- **No transactions or exactly-once delivery.** Idempotence covers producer retries only; consumption is at-least-once.
+- **No authentication or encryption** on any port, including the management API.
+- **JSON wire format** on every protocol; fine for learning and inspection, not for throughput.
 
 ---
 
@@ -743,47 +835,30 @@ These are current implementation boundaries:
 
 | Feature | Status |
 |---|---|
-| Immutable message model | Implemented |
-| Binary append-only partition logs | Implemented |
-| Sequential partition offsets and log recovery | Implemented |
-| Topic creation and multiple partitions | Implemented |
-| Topic discovery and recovery on startup | Implemented |
-| Round-robin producer | Implemented |
-| Offset-based consumer fetching | Implemented |
-| Persistent consumer-group offsets | Implemented |
-| Offset commit validation | Implemented |
-| Client TCP server and newline-delimited JSON API | Implemented |
-| Consumer-group creation and membership management | Implemented |
-| Topic subscriptions and round-robin partition assignment | Implemented |
-| Automatic consumer-group rebalancing | Implemented |
-| Assignment-aware group fetching | Implemented |
-| Multiple independent broker processes | Implemented |
-| Shared cluster configuration loading and validation | Implemented |
-| Broker metadata model and in-memory registry | Implemented |
-| Inter-broker handshake and identity validation | Implemented |
-| Persistent inter-broker TCP connections | Implemented |
-| PING/PONG health checks | Implemented |
-| Broker metadata exchange | Implemented |
-| Cluster metadata synchronization | Implemented |
-| Periodic heartbeat monitoring | Implemented |
-| Broker unavailable status tracking | Implemented |
-| Automatic reconnection attempts after broker failure | Implemented and locally tested |
+| Single-broker messaging, topics, partitions, consumer groups, offsets | Implemented |
+| Client TCP API and Java client library | Implemented |
+| Segmented logs, offset indexes, checksums, recovery, retention | Implemented |
+| Key-hash partitioning | Implemented |
+| Consumer heartbeats and expiry of inactive members | Implemented |
+| Durable, versioned cluster metadata | Implemented |
+| Leader/follower replication with ISR and high watermark | Implemented |
+| `acks` 0/1/all and `min.insync.replicas` | Implemented |
+| Controller, leader election and failover | Implemented |
+| Leader epochs and follower truncation | Implemented |
+| Idempotent producer | Implemented |
+| Management HTTP API, metrics and event log | Implemented |
+| React web console with automatic broker failover | Implemented |
+| Integration tests on real in-process clusters | Implemented |
 
 ### Planned
 
 | Area | Next work |
 |---|---|
-| Consumer reliability | Consumer heartbeats and automatic removal of inactive members |
-| Storage | Log segmentation, indexing, and retention |
-| Partitioning | Key-based partition selection |
-| Replication | Leader-follower partition model and message replication |
-| Replication reliability | Replication acknowledgements and consistency tracking |
-| Fault tolerance | Leader election and partition failover |
-| Cluster coordination | More robust metadata protocol and durable cluster metadata |
-| Security | Authentication and encrypted connections |
-| Beyond the broker | Stream processing |
-
-The next major distributed-systems milestone is **partition replication**. It should be implemented only after defining partition ownership, replication acknowledgements, and recovery behavior.
+| Cluster coordination | Consensus-backed controller (Raft) |
+| Operations | Partition reassignment and preferred-leader balancing |
+| Consumer groups | Replicated group coordination and offsets |
+| Security | Authentication and TLS |
+| Beyond the broker | Transactions and stream processing |
 
 ---
 
@@ -797,6 +872,9 @@ The next major distributed-systems milestone is **partition replication**. It sh
 | `FileChannel` | Binary partition-log persistence |
 | TCP sockets | Client-server and inter-broker communication |
 | Jackson | JSON serialization and deserialization |
+| JDK `HttpServer` | Management HTTP API and console hosting |
+| React + Vite | Web console |
+| JUnit 5 | Unit and in-process multi-broker integration tests |
 | PowerShell | TCP API and local multi-broker testing |
 
 BLACKBOX uses core Java for its broker internals rather than relying on an existing messaging framework.
