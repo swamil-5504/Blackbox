@@ -449,6 +449,46 @@ This registry covers broker identities and health only. Topic, partition and lea
 
 Broker status feeds the controller: an `UNAVAILABLE` broker is removed from the ISRs, and partitions it led get a new leader (see [Fault tolerance in action](#fault-tolerance-in-action)).
 
+### 7. Replication
+
+Every partition has a replica list, a leader and an ISR, decided by the controller.
+
+- **Leader** appends records stamped with its leader epoch and tracks each follower's log end offset from its fetch requests. The **high watermark** is the smallest log end offset in the ISR; only records below it are visible to consumers.
+- **Followers** long-poll the leader with `REPLICA_FETCH`. After a leadership change a follower asks the new leader for the end offset of its latest epoch and truncates records the new leader never had.
+- A follower that does not catch up within `replica.lag.time.max.ms` is proposed for removal from the ISR; one that catches up is proposed for re-admission. The controller commits ISR changes.
+
+An `acks=all` write, end to end:
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant L as Leader (broker-1)
+    participant F1 as Follower (broker-2)
+    participant F2 as Follower (broker-3)
+    C->>L: PUBLISH orders key=customer-7 acks=all
+    L->>L: append at offset 42 (epoch 3), LEO = 43
+    F1->>L: REPLICA_FETCH from offset 42 (long poll)
+    L-->>F1: record 42
+    F2->>L: REPLICA_FETCH from offset 42
+    L-->>F2: record 42
+    F1->>L: REPLICA_FETCH from offset 43 (acknowledges 42)
+    F2->>L: REPLICA_FETCH from offset 43
+    L->>L: every ISR member has 43, high watermark = 43
+    L-->>C: OK partition 0, offset 42
+    Note over L,F2: Consumers can now read offset 42
+```
+
+### 8. Controller and failover
+
+Every broker runs a `ClusterController`, but only one is active: the broker with the lowest ID among the brokers it sees alive, and only while it sees a strict majority of the configured brokers. The active controller:
+
+- places replicas for new topics and deletes topics,
+- elects a new leader from the ISR when a leader's broker becomes unavailable (from outside the ISR only with `unclean.leader.election=true`),
+- commits ISR shrink/expand proposals,
+- publishes a new metadata version to every broker, which persists it before applying it.
+
+This is not a consensus protocol: under asymmetric network failures two brokers can briefly both act as controller. Conflicting metadata is resolved deterministically, and `acks=all` safety rests on leader epochs, the ISR and the high watermark rather than on controller uniqueness. See [Fault tolerance in action](#fault-tolerance-in-action) for a recorded failover.
+
 ---
 
 ## TCP API
